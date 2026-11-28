@@ -2,15 +2,15 @@
 
 ## Unreleased
 
-- edit the Windows command line locally at Android shell prompts and keep active network shells responsive with a session-scoped wake lock and device activity frames
+## 1.2.0
 
-- preserve Windows Terminal paste input and apply bidirectional PTY flow control to keep shells open under load
-- use nonblocking Android PTY I/O for interactive input and output
-- fix file pulls being canceled when short Android pipe reads fill the receive queue
-- remove `clipboard push` and `clipboard pull` and drop the desktop clipboard dependency; use `clipboard set` and `clipboard get` to write and read Android clipboard text
-- add Dependabot update pull requests and a weekly pnpm security audit
-- leave the WebUI's PC host field blank when no address has been saved
-- clarify the build instructions in both READMEs and request the installed CLI version in bug reports
+- Removed `clipboard push` and `clipboard pull`. Use `sidewire clipboard set "text"` to write to Android and `sidewire clipboard get` to read to stdout. Scripts that sync the PC clipboard must handle the PC clipboard explicitly.
+- Windows Terminal now edits ordinary commands locally at Android shell prompts. Programs and password prompts use the remote PTY. Protocol 1.4 peers keep active network shells responsive with a session-scoped CPU wake lock and device activity frames.
+- Preserve Korean text, emoji and multiline paste with bidirectional PTY flow control and nonblocking Android PTY I/O. Enter waits for pending Tab completion, and background output preserves UTF-8 characters split across frames.
+- Fix file pulls interrupted by short Android pipe reads and use the KernelSU module update feed.
+- Improve WebUI responsiveness during daemon restarts and leave the PC host field blank until an address is saved.
+- Stop pairing PIN creation if the device cannot read enough random bytes.
+- Add Dependabot updates and a weekly pnpm audit, clarify build instructions and request the installed CLI version in bug reports.
 
 ## 1.1.0
 
