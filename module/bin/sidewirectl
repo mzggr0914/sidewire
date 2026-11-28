@@ -18,21 +18,32 @@ CLIPBOARD_HELPER="$SHELL_STATE_DIR/sidewire-clipboard.jar"
 export KSU_MODULE=sidewire
 
 pid_is_sidewired() {
-  pid="$1"
-  case "$pid" in '' | *[!0-9]*) return 1 ;; esac
-  [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = "sidewired" ]
+  local stat
+  case "$1" in '' | *[!0-9]*) return 1 ;; esac
+  IFS= read -r stat 2> /dev/null < "/proc/$1/stat" || return 1
+  case "$stat" in
+    "$1 (sidewired) "[!ZXx]\ *) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 cleanup_extra_daemons() {
-  keep="$1"
-  killed=0
+  local keep="$1" pid stopping="" checks=0
   for pid in $(pidof sidewired 2> /dev/null); do
-    [ -n "$keep" ] && [ "$pid" = "$keep" ] && continue
-    if pid_is_sidewired "$pid"; then
-      kill "$pid" 2> /dev/null
-      killed=1
-    fi
+    [ "$pid" = "$keep" ] && continue
+    pid_is_sidewired "$pid" || continue
+    kill "$pid" 2> /dev/null
+    stopping="$stopping $pid"
   done
-  [ "$killed" -eq 0 ] || sleep 1
+  for pid in $stopping; do
+    while pid_is_sidewired "$pid"; do
+      if [ "$checks" -ge 40 ]; then
+        echo "Timed out waiting for SideWire daemon (PID $pid) to exit." >&2
+        return 1
+      fi
+      sleep 0.05 || return 1
+      checks=$((checks + 1))
+    done
+  done
 }
 
 ensure_state() {
@@ -164,10 +175,18 @@ unpair() {
   rm -f "$file"
 }
 request_action() {
+  local result
   ensure_state
   printf '%s\n' "$1" > "$ACTION_FILE" || return 1
   chmod 0600 "$ACTION_FILE"
-  ksud module action sidewire
+  # KernelSU waits for the action script but may discard its exit status.
+  result="$(ksud module action sidewire)" || return $?
+  case "$result" in
+    *sidewire-action-ok:"$1") return 0 ;;
+  esac
+  [ -z "$result" ] || printf '%s\n' "$result" >&2
+  printf 'SideWire %s did not complete. Check the log for details.\n' "$1" >&2
+  return 1
 }
 trim_log() {
   [ -f "$LOGFILE" ] || return 0
@@ -184,27 +203,36 @@ trim_log() {
 }
 
 start_daemon() {
+  local current="" pid checks=0
   ensure_state
   [ -x "$DAEMON" ] || exit 1
-  current=""
   if [ -f "$PIDFILE" ]; then
     pid="$(cat "$PIDFILE" 2> /dev/null)"
     if pid_is_sidewired "$pid"; then current="$pid"; else rm -f "$PIDFILE"; fi
   fi
-  cleanup_extra_daemons "$current"
+  cleanup_extra_daemons "$current" || return 1
   rm -f "$LEGACY_PIDFILE"
   [ -n "$current" ] && exit 0
   write_config
   trim_log
   "$DAEMON" --config "$CONFIG" >> "$LOGFILE" 2>&1 &
-  echo $! > "$PIDFILE"
+  pid=$!
+  printf '%s\n' "$pid" > "$PIDFILE" || return 1
+  until pid_is_sidewired "$pid"; do
+    if [ "$checks" -ge 40 ] || ! kill -0 "$pid" 2> /dev/null; then
+      echo "SideWire daemon did not start. Check the log for details." >&2
+      return 1
+    fi
+    sleep 0.05 || return 1
+    checks=$((checks + 1))
+  done
 }
 unpair_all() {
   ensure_state
   rm -f "$PAIRS_DIR"/*.pair "$PAIRING_FILE"
 }
 stop_daemon() {
-  cleanup_extra_daemons ""
+  cleanup_extra_daemons "" || return 1
   rm -f "$PIDFILE" "$LEGACY_PIDFILE"
 }
 status() {
@@ -213,7 +241,6 @@ status() {
     ctx="$(cat "/proc/$pid/attr/current" 2> /dev/null)"
     echo "running pid=$pid context=$ctx"
   else
-    rm -f "$PIDFILE"
     echo stopped
   fi
 }
@@ -230,9 +257,7 @@ case "$1" in
   _start) start_daemon ;;
   _stop) stop_daemon ;;
   _restart)
-    stop_daemon
-    sleep 1
-    start_daemon
+    stop_daemon && start_daemon
     ;;
   status) status ;;
   config)

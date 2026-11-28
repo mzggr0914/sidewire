@@ -29,6 +29,7 @@ app.insertAdjacentHTML(
 );
 
 const $ = (id) => document.getElementById(id);
+const actionProgress = { start: 'Starting…', restart: 'Restarting…', stop: 'Stopping…' };
 let loadedSecurity = 'secure';
 let pinTimer = null;
 async function sh(cmd) {
@@ -53,16 +54,22 @@ function renderSecurity() {
 function stripAnsi(text) {
   return text.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, '');
 }
-async function refresh() {
+async function refreshStatus() {
   const st = await sh(`${ctl} status`).catch((e) => `error: ${e.message}`);
   $('status').textContent = st;
   $('state').textContent = st.startsWith('running') ? 'running' : 'stopped';
+}
+async function refreshLog() {
   const log = stripAnsi(await sh(`${ctl} log`).catch((e) => e.message));
   const view = $('log');
   view.textContent = log || 'No log yet.';
   requestAnimationFrame(() => {
     view.scrollTop = view.scrollHeight;
   });
+}
+async function refresh() {
+  await refreshStatus();
+  await refreshLog();
 }
 async function refreshPaired() {
   const text = await sh(`${ctl} paired`).catch(() => '');
@@ -108,13 +115,24 @@ async function load() {
   await Promise.all([refresh(), refreshPaired()]);
 }
 async function act(action) {
+  const button = $(action);
+  if (button.disabled) return;
+  const label = button.textContent;
+  const buttons = Object.keys(actionProgress).map($);
+  for (const control of buttons) control.disabled = true;
+  button.textContent = actionProgress[action];
   try {
     await sh(`${ctl} ${action}`);
     toast(`${action} OK`);
-    setTimeout(refresh, 400);
   } catch (e) {
     toast(e.message);
+  } finally {
+    await refreshStatus().finally(() => {
+      button.textContent = label;
+      for (const control of buttons) control.disabled = false;
+    });
   }
+  await refreshLog();
 }
 async function saveConfig(confirmed = false) {
   if ($('security').value === 'insecure' && loadedSecurity !== 'insecure' && !confirmed) {

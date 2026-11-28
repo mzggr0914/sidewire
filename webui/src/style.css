@@ -63,6 +63,10 @@ button {
   cursor: pointer;
   font-weight: 700;
 }
+button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
 .actions {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

@@ -15,4 +15,5 @@ case "$action" in
     echo "unknown SideWire action: $action" >&2
     exit 2
     ;;
-esac
+esac || exit $?
+printf 'sidewire-action-ok:%s\n' "$action"
