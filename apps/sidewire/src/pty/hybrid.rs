@@ -1,5 +1,5 @@
 use super::*;
-use crate::console_output::StreamOutput;
+use crate::console_output::{StreamOutput, Utf8ConsoleDecoder};
 use sidewire_protocol::{Frame, PTY_FRAME_BYTES, PTY_WINDOW_FRAMES};
 use std::collections::VecDeque;
 use unicode_segmentation::UnicodeSegmentation;
@@ -79,6 +79,7 @@ struct Terminal {
     deferred_prompt: Option<u64>,
     completion: Option<(String, usize)>,
     listed: Option<(String, usize)>,
+    deferred_enter: Option<Vec<u8>>,
 }
 
 impl Terminal {
@@ -89,7 +90,8 @@ impl Terminal {
         }
     }
 
-    fn output(&mut self, out: &mut StreamOutput, bytes: &[u8]) -> Result<()> {
+    fn output(&mut self, out: &mut StreamOutput, text: &str) -> std::io::Result<()> {
+        let bytes = text.as_bytes();
         if self.editing {
             out.write_chunk(b"\r\x1b[K")?;
             out.write_chunk(bytes)?;
@@ -107,7 +109,11 @@ impl Terminal {
                 self.prompt_tail.extend_from_slice(bytes);
             }
             if self.prompt_tail.len() > 4096 {
-                self.prompt_tail.drain(..self.prompt_tail.len() - 4096);
+                let mut cut = self.prompt_tail.len() - 4096;
+                while self.prompt_tail[cut] & 0xc0 == 0x80 {
+                    cut += 1;
+                }
+                self.prompt_tail.drain(..cut);
             }
         }
         Ok(())
@@ -138,7 +144,7 @@ impl Terminal {
         Ok(())
     }
 
-    fn redraw(&self, out: &mut StreamOutput) -> Result<()> {
+    fn redraw(&self, out: &mut StreamOutput) -> std::io::Result<()> {
         let start = self.start_col.min(self.columns.saturating_sub(2));
         let available = usize::from(self.columns.saturating_sub(start + 1)).max(1);
         let prefix = &self.line.text[..self.line.cursor];
@@ -167,7 +173,8 @@ impl Terminal {
             rendered.push(if ch.is_control() { ' ' } else { ch });
         }
         use std::fmt::Write as _;
-        write!(rendered, "\x1b[{}G", usize::from(start) + cursor_cells + 1)?;
+        write!(rendered, "\x1b[{}G", usize::from(start) + cursor_cells + 1)
+            .expect("writing to a String");
         out.write_chunk(rendered.as_bytes())?;
         Ok(())
     }
@@ -175,6 +182,7 @@ impl Terminal {
     fn leave(&mut self, out: &mut StreamOutput) -> Result<()> {
         self.editing = false;
         self.completion = None;
+        self.deferred_enter = None;
         self.listed = None;
         self.escape.clear();
         self.prompt_tail.clear();
@@ -361,6 +369,16 @@ impl Terminal {
             match ch {
                 27 => self.escape.push('\x1b'),
                 13 | 10 => {
+                    if self.completion.as_ref().is_some_and(|(text, cursor)| {
+                        text == &self.line.text && *cursor == self.line.cursor
+                    }) {
+                        // Replay Enter and any typeahead in this console event in order.
+                        // The bounded console channel holds later events until the reply.
+                        let mut held = vec![ch];
+                        held.extend_from_slice(bytes);
+                        self.deferred_enter = Some(held);
+                        break;
+                    }
                     self.submit(out, queue)?;
                     self.skip_lf = ch == 13;
                 }
@@ -416,7 +434,13 @@ impl Terminal {
         Ok(())
     }
 
-    fn completed(&mut self, out: &mut StreamOutput, reply: PtyCompleteResult) -> Result<()> {
+    fn completed(
+        &mut self,
+        out: &mut StreamOutput,
+        reply: PtyCompleteResult,
+        queue: &mut VecDeque<Frame>,
+    ) -> Result<()> {
+        let held = self.deferred_enter.take();
         if !self.editing
             || self.completion.take().as_ref() != Some(&(self.line.text.clone(), self.line.cursor))
         {
@@ -440,7 +464,11 @@ impl Terminal {
             self.line.text = reply.line;
             self.line.cursor = cursor;
             self.listed = Some((self.line.text.clone(), cursor));
-            self.redraw(out)?;
+            if let Some(keys) = held {
+                self.input(&keys, out, queue)?;
+            } else {
+                self.redraw(out)?;
+            }
         }
         Ok(())
     }
@@ -494,6 +522,9 @@ pub(super) async fn run(control: &str, device: Option<String>, run_as: RunAs) ->
     };
     let mut out = StreamOutput::stdout();
     let mut terminal = Terminal::default();
+    // Only remote bytes may complete a remote UTF-8 sequence. Local cursor moves,
+    // redraws and keystrokes use the console independently.
+    let mut remote_text = Utf8ConsoleDecoder::default();
     let ui = async {
         let mut queue = VecDeque::new();
         loop {
@@ -501,7 +532,7 @@ pub(super) async fn run(control: &str, device: Option<String>, run_as: RunAs) ->
                 slot = tx.reserve(), if !queue.is_empty() => {
                     slot?.send(queue.pop_front().expect("nonempty write queue"));
                 }
-                event = events.recv(), if queue.len() < PTY_WINDOW_FRAMES => {
+                event = events.recv(), if queue.len() < PTY_WINDOW_FRAMES && terminal.deferred_enter.is_none() => {
                     match event.context("console reader stopped")? {
                         ConsoleEvent::Input(data) => terminal.input(&data, &mut out, &mut queue)?,
                         ConsoleEvent::Resize { cols, rows } => {
@@ -517,13 +548,13 @@ pub(super) async fn run(control: &str, device: Option<String>, run_as: RunAs) ->
                 remote = remote_rx.recv() => {
                     let remote = remote.context("PTY network reader stopped")??;
                     match remote.kind {
-                        FrameKind::PtyOutput => terminal.output(&mut out, &remote.payload)?,
+                        FrameKind::PtyOutput => remote_text.push(&remote.payload, |text| terminal.output(&mut out, text))?,
                         FrameKind::ShellPrompt => {
                             let (position, prompt) = remote.payload.split_at_checked(8).context("invalid shell input position")?;
-                            terminal.output(&mut out, prompt)?;
+                            remote_text.push(prompt, |text| terminal.output(&mut out, text))?;
                             terminal.ready(&mut out, u64::from_be_bytes(position.try_into()?))?;
                         }
-                        FrameKind::PtyCompleteResult => terminal.completed(&mut out, decode(&remote.payload)?)?,
+                        FrameKind::PtyCompleteResult => terminal.completed(&mut out, decode(&remote.payload)?, &mut queue)?,
                         FrameKind::PtyExit => {
                             let exit: PtyExit = decode(&remote.payload)?;
                             if exit.code.unwrap_or(0) != 0 { bail!("remote PTY exited (code {:?})", exit.code); }
@@ -544,6 +575,7 @@ pub(super) async fn run(control: &str, device: Option<String>, run_as: RunAs) ->
     if terminal.editing || terminal.paste {
         let _ = out.write_chunk(PASTE_OFF);
     }
+    remote_text.finish(|text| out.write_chunk(text.as_bytes()))?;
     out.finish()?;
     result
 }
@@ -583,6 +615,54 @@ mod tests {
         assert!(!term.paste);
         let bytes: Vec<_> = frames.into_iter().flat_map(|frame| frame.payload).collect();
         assert_eq!(bytes, "한\r🙂\r\rlast".as_bytes());
+    }
+
+    #[test]
+    fn enter_waits_for_tab_and_replays_typeahead_once() {
+        let mut term = Terminal {
+            editing: true,
+            columns: 80,
+            ..Terminal::default()
+        };
+        let mut out = StreamOutput::stdout();
+        let mut frames = VecDeque::new();
+        term.input(b"cat rep\t\r\nnext", &mut out, &mut frames)
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.pop_front().unwrap().kind, FrameKind::PtyComplete);
+        let reply = PtyCompleteResult {
+            line: "cat report".into(),
+            cursor: 10,
+            candidates: vec![],
+            candidate_count: 1,
+        };
+        term.completed(&mut out, reply, &mut frames).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].kind, FrameKind::ShellLine);
+        assert_eq!(frames[0].payload, b"cat report\n");
+        assert_eq!(frames[1].kind, FrameKind::PtyInput);
+        assert_eq!(frames[1].payload, b"next");
+        assert!(term.deferred_enter.is_none());
+    }
+
+    #[test]
+    fn incomplete_remote_text_does_not_trigger_editor_output() {
+        let mut decoder = Utf8ConsoleDecoder::default();
+        for ch in ["한", "🙂"] {
+            for split in 1..ch.len() {
+                decoder
+                    .push(&ch.as_bytes()[..split], |_| panic!("premature redraw"))
+                    .unwrap();
+                let mut rendered = String::new();
+                decoder
+                    .push(&ch.as_bytes()[split..], |s| {
+                        rendered.push_str(s);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(rendered, ch);
+            }
+        }
     }
 
     #[test]
