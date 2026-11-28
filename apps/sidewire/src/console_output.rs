@@ -80,13 +80,13 @@ impl StreamOutput {
 
 #[cfg(any(windows, test))]
 #[derive(Default)]
-struct Utf8ConsoleDecoder {
+pub(super) struct Utf8ConsoleDecoder {
     pending: Vec<u8>,
 }
 
 #[cfg(any(windows, test))]
 impl Utf8ConsoleDecoder {
-    fn push<F>(&mut self, bytes: &[u8], mut emit: F) -> io::Result<()>
+    pub(super) fn push<F>(&mut self, bytes: &[u8], mut emit: F) -> io::Result<()>
     where
         F: FnMut(&str) -> io::Result<()>,
     {
@@ -120,7 +120,7 @@ impl Utf8ConsoleDecoder {
         }
     }
 
-    fn finish<F>(&mut self, mut emit: F) -> io::Result<()>
+    pub(super) fn finish<F>(&mut self, mut emit: F) -> io::Result<()>
     where
         F: FnMut(&str) -> io::Result<()>,
     {
