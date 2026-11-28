@@ -130,13 +130,13 @@ write_config() {
 }
 pair() {
   ensure_state
-  bytes="$(od -An -N3 -tu1 /dev/urandom 2> /dev/null)"
+  bytes="$(od -An -N3 -tu1 /dev/urandom 2> /dev/null)" || bytes=""
   set -- $bytes
-  if [ "$#" -eq 3 ]; then
-    raw=$(($1 * 65536 + $2 * 256 + $3))
-  else
-    raw=$(date +%s)
+  if [ "$#" -ne 3 ]; then
+    echo "Could not read enough random bytes to generate a pairing PIN." >&2
+    return 1
   fi
+  raw=$(($1 * 65536 + $2 * 256 + $3))
   pin="$(printf '%06d' $((raw % 1000000)))"
   now="$(date +%s)"
   {
