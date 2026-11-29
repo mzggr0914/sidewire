@@ -148,6 +148,13 @@ pub(super) async fn run(
         (None, request.args)
     };
     let mut command = command_for_identity(&request.program, &args, request.identity);
+    #[cfg(target_os = "android")]
+    if request.program == "/system/bin/sh" {
+        command.current_dir(match request.identity {
+            sidewire_protocol::ExecIdentity::Shell => "/data/local/tmp",
+            sidewire_protocol::ExecIdentity::Root => "/",
+        });
+    }
     command
         .env("TERM", &request.term)
         .env("COLORTERM", "truecolor")
