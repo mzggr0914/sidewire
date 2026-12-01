@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.2.1
+
+- Install or update SideWire without rebooting on KernelSU builds with Hot install support. The WebUI is available immediately. An update restarts an already running daemon, and installations honor the Autostart setting.
+- Start Android shell PTY sessions in `/data/local/tmp` for the shell identity and `/` for root.
+
 ## 1.2.0
 
 - Removed `clipboard push` and `clipboard pull`. Use `sidewire clipboard set "text"` to write to Android and `sidewire clipboard get` to read to stdout. Scripts that sync the PC clipboard must handle the PC clipboard explicitly.

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, codex/windows-pty, codex/shell-default, feature/hot-install]
+    branches: [main, master, codex/windows-pty, codex/shell-default]
   pull_request:
 
 permissions:
@@ -170,10 +170,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: bash scripts/release.sh --android-only
       - uses: actions/upload-artifact@v7.0.2
-        if: >-
-          github.ref == 'refs/heads/codex/windows-pty' ||
-          github.ref == 'refs/heads/codex/shell-default' ||
-          github.ref == 'refs/heads/feature/hot-install'
+        if: github.ref == 'refs/heads/codex/windows-pty' || github.ref == 'refs/heads/codex/shell-default'
         with:
           name: sidewire-kernelsu-arm64
           if-no-files-found: error
