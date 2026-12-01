@@ -26,6 +26,13 @@ pid_is_sidewired() {
     *) return 1 ;;
   esac
 }
+has_running_daemon() {
+  local pid
+  for pid in $(pidof sidewired 2> /dev/null); do
+    pid_is_sidewired "$pid" && return 0
+  done
+  return 1
+}
 cleanup_extra_daemons() {
   local keep="$1" pid stopping="" checks=0
   for pid in $(pidof sidewired 2> /dev/null); do
@@ -257,6 +264,9 @@ case "$1" in
   _start) start_daemon ;;
   _stop) stop_daemon ;;
   _restart)
+    if [ "${2:-}" = "--hot-install" ] && [ "$(get autostart)" != "1" ] && ! has_running_daemon; then
+      exit 0
+    fi
     stop_daemon && start_daemon
     ;;
   status) status ;;

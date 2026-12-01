@@ -7,13 +7,19 @@ set_perm "$MODPATH/bin/sidewirectl" 0 0 0755
 set_perm "$MODPATH/bin/sidewire-clipboard.jar" 0 0 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
+set_perm "$MODPATH/hotinstall.sh" 0 0 0755
 set_perm "$MODPATH/sepolicy.rule" 0 0 0644
 export KSU_MODULE=sidewire
-for pid in $(pidof sidewired 2> /dev/null); do
-  [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = "sidewired" ] && kill "$pid" 2> /dev/null
-done
-sleep 1
-rm -f /data/adb/sidewire/sidewired.pid /data/adb/modules/sidewire/sidewired.pid
+if [ "${KSU_HAS_HOT_INSTALL:-}" = "true" ]; then
+  export MODULE_HOT_INSTALL_REQUEST=true
+  export MODULE_HOT_RUN_SCRIPT=hotinstall.sh
+else
+  for pid in $(pidof sidewired 2> /dev/null); do
+    [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = "sidewired" ] && kill "$pid" 2> /dev/null
+  done
+  sleep 1
+  rm -f /data/adb/sidewire/sidewired.pid /data/adb/modules/sidewire/sidewired.pid
+fi
 STATE_DIR="/data/adb/sidewire"
 PAIRS_DIR="$STATE_DIR/paired_hosts"
 OLD_PAIRS="/data/adb/modules/sidewire/config/paired_hosts"

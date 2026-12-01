@@ -61,12 +61,12 @@ trap 'rm -rf -- "$scratch"' EXIT
 stage="$scratch/module"
 mkdir -p "$stage/bin" "$stage/webroot" "$ROOT/dist"
 install -m 0644 module/module.prop module/sepolicy.rule "$stage/"
-install -m 0755 module/action.sh module/customize.sh module/service.sh "$stage/"
+install -m 0755 module/action.sh module/customize.sh module/hotinstall.sh module/service.sh "$stage/"
 install -m 0755 module/bin/sidewirectl "$daemon" "$stage/bin/"
 install -m 0644 "$clipboard" "$stage/bin/"
 cp -R webui/dist/. "$stage/webroot/"
 
-for script in action.sh customize.sh service.sh bin/sidewirectl; do
+for script in action.sh customize.sh hotinstall.sh service.sh bin/sidewirectl; do
   if LC_ALL=C grep -q $'\r' "$stage/$script"; then
     echo "Module script must use LF line endings: $script" >&2
     exit 1
@@ -83,7 +83,7 @@ if grep -Fq '\' <<< "$entries"; then
   echo "Release ZIP contains Windows-style path separators." >&2
   exit 1
 fi
-for entry in module.prop sepolicy.rule action.sh customize.sh service.sh \
+for entry in module.prop sepolicy.rule action.sh customize.sh hotinstall.sh service.sh \
   bin/sidewired bin/sidewirectl bin/sidewire-clipboard.jar webroot/index.html; do
   if ! grep -Fxq "$entry" <<< "$entries"; then
     echo "Release ZIP is missing $entry at the module root." >&2
