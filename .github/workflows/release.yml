@@ -117,7 +117,7 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
       - name: Create release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           name: SideWire ${{ github.ref_name }}
           generate_release_notes: true
