@@ -4,19 +4,43 @@ pub(super) async fn request_control(
     control: &str,
     request: &ControlRequest,
 ) -> Result<ControlResponse> {
+    request_with_progress(control, request, None).await
+}
+
+pub(super) async fn request_with_progress(
+    control: &str,
+    request: &ControlRequest,
+    progress: Option<&mut progress::FileMeter>,
+) -> Result<ControlResponse> {
     let mut stream = crate::control::connect(control).await?;
     let mut encoded = serde_json::to_vec(request)?;
     encoded.push(b'\n');
     stream.write_all(&encoded).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
+    read_response(BufReader::new(stream), progress).await
+}
+
+async fn read_response(
+    mut reader: impl AsyncBufReadExt + Unpin,
+    mut progress: Option<&mut progress::FileMeter>,
+) -> Result<ControlResponse> {
     let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    if line.is_empty() {
-        bail!("SideWire server closed control connection");
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            bail!("SideWire server closed control connection");
+        }
+        match serde_json::from_str(&line)? {
+            ControlResponse::Progress { bytes, total } => {
+                progress
+                    .as_mut()
+                    .context("unexpected transfer progress")?
+                    .update(bytes, total);
+            }
+            response => return Ok(response),
+        }
     }
-    Ok(serde_json::from_str(line.trim_end())?)
 }
 
 pub(super) async fn list_devices(control: &str) -> Result<Vec<server::DeviceInfo>> {
@@ -393,29 +417,42 @@ pub(super) async fn run_install(
     run_as: RunAs,
     allow_test: bool,
     apk: PathBuf,
+    no_progress: bool,
 ) -> Result<()> {
     let local = tokio::fs::canonicalize(apk).await?;
     let remote = format!(
         "/data/local/tmp/sidewire-install-{:016x}.apk",
         rand::random::<u64>()
     );
-    let push = ControlRequest::Push {
-        device: device.clone(),
-        local: local.to_string_lossy().into_owned(),
-        remote: remote.clone(),
-        run_as,
-    };
-    match request_control(control, &push).await? {
-        ControlResponse::Ok { message } => println!("{message}"),
-        ControlResponse::Error { message } => bail!(message),
-        _ => bail!("unexpected server response"),
-    }
+    let mut display = progress::Display::new(no_progress);
+    let meter = display.meter(format!(
+        "Upload {}",
+        local.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    meter.plan(1, Some(tokio::fs::metadata(&local).await?.len()));
+    let bytes = display
+        .run(transfer::push_file(
+            control,
+            device.clone(),
+            run_as,
+            &local,
+            remote.clone(),
+            &meter,
+        ))
+        .await?;
+    println!("pushed {bytes} bytes");
     let mut args = vec!["install".into(), "-r".into()];
     if allow_test {
         args.push("-t".into());
     }
     args.push(remote.clone());
-    let result = exec_control(control, device.clone(), run_as, "/system/bin/pm", args).await;
+    let result = tokio::select! {
+        result = exec_control(control, device.clone(), run_as, "/system/bin/pm", args) => result,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            Err(anyhow::anyhow!("installation interrupted"))
+        }
+    };
     let _ = exec_control(
         control,
         device,
@@ -537,6 +574,7 @@ pub(super) async fn run_screencap(
     }
     let local = absolute_output(output)?;
     let pull = ControlRequest::Pull {
+        progress: false,
         device: device.clone(),
         remote: remote.clone(),
         local: local.to_string_lossy().into_owned(),
@@ -665,6 +703,21 @@ mod tests {
     use super::{select_device, selector_matches};
     use crate::server::DeviceInfo;
 
+    #[tokio::test]
+    async fn accepts_legacy_final_reply_and_reports_errors_after_progress() {
+        let meter = progress::Meter::default();
+        let mut file = meter.start();
+        let reply = b"{\"status\":\"ok\",\"message\":\"pushed 5 bytes\"}\n";
+        assert!(matches!(
+            read_response(&reply[..], Some(&mut file)).await.unwrap(),
+            ControlResponse::Ok { .. }
+        ));
+        let reply = b"{\"status\":\"progress\",\"bytes\":3,\"total\":5}\n{\"status\":\"error\",\"message\":\"disk full\"}\n";
+        assert!(
+            matches!(read_response(&reply[..], Some(&mut file)).await.unwrap(), ControlResponse::Error { message } if message == "disk full")
+        );
+    }
+
     fn device(id: &str, name: &str) -> DeviceInfo {
         DeviceInfo {
             id: id.into(),
@@ -752,6 +805,7 @@ mod tests {
                     RunAs::Root,
                     allow_test,
                     apk.clone(),
+                    true,
                 )
             )
         })

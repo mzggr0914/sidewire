@@ -1,8 +1,8 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 use anyhow::{Context, Result};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use sidewire_protocol::{PtyCompleteRequest, PtyCompleteResult};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -11,71 +11,76 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 #[derive(Clone)]
 struct CachedDirEntry {
     name: String,
     is_dir: bool,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 struct CachedDirectory {
     loaded_at: Instant,
     entries: Arc<Vec<CachedDirEntry>>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 static DIRECTORY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDirectory>>> = OnceLock::new();
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 const DIRECTORY_CACHE_TTL: Duration = Duration::from_millis(750);
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 const DIRECTORY_CACHE_LIMIT: usize = 64;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 const MAX_COMPLETION_CANDIDATES: usize = 256;
 
 #[cfg(any(target_os = "android", test))]
-fn completion_token_start(line: &str, cursor: usize) -> usize {
-    let mut start = 0usize;
-    let mut quote = None;
-    for (index, character) in line[..cursor].char_indices() {
-        match quote {
-            Some(active) if character == active => quote = None,
-            Some(_) => {}
-            None if matches!(character, '\'' | '"') => {
-                quote = Some(character);
-                if start == index {
-                    start = index + character.len_utf8();
+#[derive(Default)]
+struct Token {
+    start: usize,
+    segment: usize,
+    text: String,
+    quote: Option<char>,
+    dangling_escape: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn token_at(line: &str, cursor: usize) -> Token {
+    let mut token = Token::default();
+    let mut chars = line[..cursor].char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if token.quote == Some(ch) {
+            token.quote = None;
+        } else if ch == '\\' && token.quote != Some('\'') {
+            let Some(&(_, next)) = chars.peek() else {
+                token.dangling_escape = true;
+                break;
+            };
+            if token.quote.is_none() || matches!(next, '$' | '\x60' | '"' | '\\' | '\n') {
+                chars.next();
+                if next != '\n' {
+                    token.text.push(next);
                 }
+            } else {
+                token.text.push(ch);
             }
-            None if character.is_whitespace() || "|;&()<>".contains(character) => {
-                start = index + character.len_utf8();
+        } else if token.quote.is_none() && matches!(ch, '\'' | '"') {
+            token.quote = Some(ch);
+        } else if token.quote.is_none() && (" \t\n|;&()<>".contains(ch)) {
+            token.start = index + ch.len_utf8();
+            token.text.clear();
+            if "|;&()\n".contains(ch) {
+                token.segment = token.start;
             }
-            None => {}
+        } else {
+            token.text.push(ch);
         }
     }
-    start
+    token
 }
 
 #[cfg(any(target_os = "android", test))]
-fn command_segment_start(line: &str, cursor: usize) -> usize {
-    let mut start = 0usize;
-    let mut quote = None;
-    for (index, character) in line[..cursor].char_indices() {
-        match quote {
-            Some(active) if character == active => quote = None,
-            Some(_) => {}
-            None if matches!(character, '\'' | '"') => quote = Some(character),
-            None if "|;&()".contains(character) => start = index + character.len_utf8(),
-            None => {}
-        }
-    }
-    start
-}
-
-#[cfg(any(target_os = "android", test))]
-fn command_context(line: &str, token_start: usize) -> (bool, Option<&str>) {
-    let segment_start = command_segment_start(line, token_start);
-    let before = line[segment_start..token_start].trim();
+fn command_context<'a>(line: &'a str, token: &Token) -> (bool, Option<&'a str>) {
+    let before = line[token.segment..token.start].trim();
     if before.is_empty() {
         return (true, None);
     }
@@ -106,7 +111,7 @@ fn common_completion_prefix(values: &[String]) -> String {
     prefix
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 fn completion_entries(path: &Path) -> Result<Arc<Vec<CachedDirEntry>>> {
     let cache = DIRECTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -155,7 +160,7 @@ fn completion_entries(path: &Path) -> Result<Arc<Vec<CachedDirEntry>>> {
     Ok(entries)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 fn process_env(pid: u32, key: &str) -> Option<String> {
     let data = fs::read(format!("/proc/{pid}/environ")).ok()?;
     let prefix = format!("{key}=");
@@ -165,18 +170,21 @@ fn process_env(pid: u32, key: &str) -> Option<String> {
     })
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 fn finish_completion(
     request: &PtyCompleteRequest,
-    start: usize,
+    token: &Token,
     cursor: usize,
-    typed: &str,
     mut candidates: Vec<String>,
 ) -> PtyCompleteResult {
+    // Do not insert terminal control sequences or submit multiple lines via Tab.
+    candidates.retain(|s| !s.chars().any(char::is_control));
     candidates.sort_unstable();
     candidates.dedup();
     let candidate_count = candidates.len() as u32;
-    let replacement = if let Some(first) = candidates.first() {
+    let mut line = request.line.clone();
+    let mut position = cursor;
+    if let Some(first) = candidates.first() {
         let mut prefix = first.clone();
         for candidate in &candidates[1..] {
             shrink_common_prefix(&mut prefix, candidate);
@@ -184,33 +192,56 @@ fn finish_completion(
                 break;
             }
         }
-        if candidates.len() == 1 || prefix.len() > typed.len() {
-            prefix
-        } else {
-            typed.to_owned()
+        // Preserve the user's spelling, including quotes, ~/ and prior escapes.
+        let mut extra = String::new();
+        for ch in prefix.strip_prefix(&token.text).unwrap_or_default().chars() {
+            match token.quote {
+                Some('\'') if ch == '\'' => extra.push_str("'\\''"),
+                Some('"') if matches!(ch, '"' | '\\' | '$' | '\x60') => {
+                    extra.push('\\');
+                    extra.push(ch);
+                }
+                None if ch.is_ascii()
+                    && !ch.is_ascii_alphanumeric()
+                    && !"/_.-+,:@%".contains(ch) =>
+                {
+                    extra.push('\\');
+                    extra.push(ch);
+                }
+                _ => extra.push(ch),
+            }
         }
-    } else {
-        typed.to_owned()
-    };
+        position += extra.len();
+        if candidate_count == 1
+            && let Some(quote) = token.quote
+        {
+            let tail = &line[cursor..];
+            if tail.is_empty() {
+                extra.push(quote);
+            }
+            if !prefix.ends_with('/') && (tail.is_empty() || tail.starts_with(quote)) {
+                position += 1;
+            }
+        }
+        line.insert_str(cursor, &extra);
+    }
     candidates.truncate(MAX_COMPLETION_CANDIDATES);
-    let mut line = request.line.clone();
-    line.replace_range(start..cursor, &replacement);
     PtyCompleteResult {
         line,
-        cursor: (start + replacement.len()) as u32,
+        cursor: position as u32,
         candidates,
         candidate_count,
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 fn complete_program(
     pid: u32,
     request: &PtyCompleteRequest,
-    start: usize,
+    token: &Token,
     cursor: usize,
-    typed: &str,
 ) -> Result<PtyCompleteResult> {
+    let typed = token.text.as_str();
     let path = process_env(pid, "PATH").unwrap_or_else(|| {
         "/product/bin:/apex/com.android.runtime/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin"
             .into()
@@ -228,10 +259,10 @@ fn complete_program(
             candidates.push(entry.name.clone());
         }
     }
-    Ok(finish_completion(request, start, cursor, typed, candidates))
+    Ok(finish_completion(request, token, cursor, candidates))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 pub(super) fn complete_pty_path(
     pid: u32,
     request: &PtyCompleteRequest,
@@ -240,18 +271,21 @@ pub(super) fn complete_pty_path(
     while cursor > 0 && !request.line.is_char_boundary(cursor) {
         cursor -= 1;
     }
-    let start = completion_token_start(&request.line, cursor);
-    let typed = &request.line[start..cursor];
-    let (command_position, command) = command_context(&request.line, start);
-    if command_position && !typed.contains('/') {
-        return complete_program(pid, request, start, cursor, typed);
+    let token = token_at(&request.line, cursor);
+    if token.dangling_escape {
+        return Ok(finish_completion(request, &token, cursor, Vec::new()));
     }
-    if typed == "~" {
+    let typed = token.text.as_str();
+    let (command_position, command) = command_context(&request.line, &token);
+    if command_position && !typed.contains('/') {
+        return complete_program(pid, request, &token, cursor);
+    }
+    let expand_home = request.line[token.start..cursor].starts_with('~');
+    if typed == "~" && expand_home {
         return Ok(finish_completion(
             request,
-            start,
+            &token,
             cursor,
-            typed,
             vec!["~/".into()],
         ));
     }
@@ -260,22 +294,27 @@ pub(super) fn complete_pty_path(
     let (directory_text, needle) = typed.split_at(split);
     let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
         .with_context(|| format!("read PTY cwd for pid {pid}"))?;
-    let search_dir = if let Some(relative) = directory_text.strip_prefix("~/") {
-        process_env(pid, "HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.clone())
-            .join(relative)
-    } else if directory_text.starts_with('/') {
-        PathBuf::from(directory_text)
-    } else if directory_text.is_empty() {
-        cwd
-    } else {
-        cwd.join(directory_text)
-    };
+    let search_dir =
+        if let Some(relative) = directory_text.strip_prefix("~/").filter(|_| expand_home) {
+            process_env(pid, "HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cwd.clone())
+                .join(relative)
+        } else if directory_text.starts_with('/') {
+            PathBuf::from(directory_text)
+        } else if directory_text.is_empty() {
+            cwd
+        } else {
+            cwd.join(directory_text)
+        };
 
     let directory_only = command == Some("cd");
     let mut candidates = Vec::new();
-    for entry in completion_entries(&search_dir)?.iter() {
+    let Ok(entries) = completion_entries(&search_dir) else {
+        // A vanished or mistyped directory must not terminate the shell.
+        return Ok(finish_completion(request, &token, cursor, candidates));
+    };
+    for entry in entries.iter() {
         if !entry.name.starts_with(needle) || (directory_only && !entry.is_dir) {
             continue;
         }
@@ -285,23 +324,37 @@ pub(super) fn complete_pty_path(
         }
         candidates.push(candidate);
     }
-    Ok(finish_completion(request, start, cursor, typed, candidates))
+    Ok(finish_completion(request, &token, cursor, candidates))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{command_context, common_completion_prefix, completion_token_start};
+    use super::*;
+
+    fn complete(line: &str, cursor: usize, names: &[&str]) -> PtyCompleteResult {
+        finish_completion(
+            &PtyCompleteRequest {
+                line: line.into(),
+                cursor: cursor as u32,
+            },
+            &token_at(line, cursor),
+            cursor,
+            names.iter().map(|s| s.to_string()).collect(),
+        )
+    }
 
     #[test]
     fn finds_path_token_after_shell_separator() {
         let line = "echo ok && cd /sys/cl";
-        assert_eq!(completion_token_start(line, line.len()), 14);
+        assert_eq!(token_at(line, line.len()).start, 14);
     }
 
     #[test]
     fn skips_opening_quote_in_path_token() {
         let line = "cat \"foo bar/ba";
-        assert_eq!(completion_token_start(line, line.len()), 5);
+        let token = token_at(line, line.len());
+        assert_eq!(token.text, "foo bar/ba");
+        assert_eq!(token.quote, Some('"'));
     }
 
     #[test]
@@ -313,14 +366,93 @@ mod tests {
     #[test]
     fn detects_command_position_after_separator() {
         let line = "echo ok && getpr";
-        let start = completion_token_start(line, line.len());
-        assert_eq!(command_context(line, start), (true, None));
+        assert_eq!(
+            command_context(line, &token_at(line, line.len())),
+            (true, None)
+        );
     }
 
     #[test]
     fn detects_cd_argument_context() {
         let line = "cd /sys/cl";
-        let start = completion_token_start(line, line.len());
-        assert_eq!(command_context(line, start), (false, Some("cd")));
+        assert_eq!(
+            command_context(line, &token_at(line, line.len())),
+            (false, Some("cd"))
+        );
+    }
+
+    #[test]
+    fn consecutive_tabs_keep_one_path_argument() {
+        let dir = complete("cd MP", 5, &["MP Manager/"]);
+        assert_eq!(dir.line, r"cd MP\ Manager/");
+        let line = dir.line + "Ex";
+        let next = complete(&line, line.len(), &["MP Manager/Extracted APKs/"]);
+        assert_eq!(next.line, r"cd MP\ Manager/Extracted\ APKs/");
+        assert_eq!(
+            token_at(&next.line, next.cursor as usize).text,
+            "MP Manager/Extracted APKs/"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lookup_reuses_escaped_or_quoted_directories_on_disk() {
+        let dir = std::env::temp_dir().join(format!("sidewire-complete-{}", rand::random::<u64>()));
+        let nested = dir.join("MP Manager/Extracted APKs");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("피아노 타일 2 v1.13.8.apks");
+        fs::write(&file, []).unwrap();
+        for quote in ["", "\"", "'"] {
+            let mut line = format!("mv {quote}{}/", dir.display());
+            let mut cursor = line.len();
+            for partial in ["MP", "Ex", "피"] {
+                line.insert_str(cursor, partial);
+                let result = complete_pty_path(
+                    std::process::id(),
+                    &PtyCompleteRequest {
+                        line,
+                        cursor: (cursor + partial.len()) as u32,
+                    },
+                )
+                .unwrap();
+                assert_eq!(result.candidate_count, 1);
+                line = result.line;
+                cursor = result.cursor as usize;
+            }
+            assert_eq!(cursor, line.len());
+            assert_eq!(token_at(&line, cursor).text, file.to_str().unwrap());
+        }
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(nested).unwrap();
+        fs::remove_dir(dir.join("MP Manager")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn quoted_directories_keep_cursor_inside_and_files_close_once() {
+        let dir = complete("cd \"MP", 6, &["MP Manager/"]);
+        assert_eq!(dir.line, "cd \"MP Manager/\"");
+        assert_eq!(dir.cursor as usize, dir.line.len() - 1);
+        let file = complete(
+            "mv \"피\" /sdcard",
+            "mv \"피".len(),
+            &["피아노 타일 2.apks"],
+        );
+        assert_eq!(file.line, "mv \"피아노 타일 2.apks\" /sdcard");
+        assert_eq!(&file.line[file.cursor as usize..], " /sdcard");
+        let multi = complete("cd 'M", 5, &["MP A/", "MP B/"]);
+        assert_eq!(multi.line, "cd 'MP ");
+    }
+
+    #[test]
+    fn metacharacters_round_trip_in_each_quoting_mode() {
+        for line in ["cat f", "cat 'f", "cat \"f"] {
+            let name = "foo's ($x) & \"a\"\\b;😀";
+            let out = complete(line, line.len(), &[name, "f\nbad"]);
+            let parsed = token_at(&out.line, out.cursor as usize);
+            assert_eq!(parsed.text, name);
+            assert_eq!(parsed.quote, None);
+            assert_eq!(out.candidate_count, 1);
+        }
     }
 }

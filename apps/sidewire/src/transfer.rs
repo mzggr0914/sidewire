@@ -1,5 +1,6 @@
 use super::*;
-use crate::client::{exec_control, list_devices, request_control};
+use crate::client::{exec_control, list_devices, request_with_progress};
+use crate::progress::{Display, Meter};
 use std::path::{Component, Path};
 
 const MAX_TRANSFER_JOBS: usize = 16;
@@ -89,22 +90,28 @@ fn remote_join(base: &str, relative: &Path) -> Result<String> {
     }
     Ok(output)
 }
-async fn push_file(
+pub(super) async fn push_file(
     control: &str,
     device: Option<String>,
     run_as: RunAs,
     local: &Path,
     remote: String,
+    meter: &Meter,
 ) -> Result<u64> {
     let size = tokio::fs::metadata(local).await?.len();
+    let mut file = meter.start();
     let request = ControlRequest::Push {
+        progress: meter.enabled(),
         device,
         local: local.to_string_lossy().into_owned(),
         remote,
         run_as,
     };
-    match request_control(control, &request).await? {
-        ControlResponse::Ok { .. } => Ok(size),
+    match request_with_progress(control, &request, Some(&mut file)).await? {
+        ControlResponse::Ok { .. } => {
+            file.finish(size);
+            Ok(size)
+        }
         ControlResponse::Error { message } => bail!(message),
         _ => bail!("unexpected push response"),
     }
@@ -116,15 +123,22 @@ async fn pull_file(
     run_as: RunAs,
     remote: String,
     local: &Path,
+    meter: &Meter,
 ) -> Result<u64> {
+    let mut file = meter.start();
     let request = ControlRequest::Pull {
+        progress: meter.enabled(),
         device,
         remote,
         local: local.to_string_lossy().into_owned(),
         run_as,
     };
-    match request_control(control, &request).await? {
-        ControlResponse::Ok { .. } => Ok(tokio::fs::metadata(local).await?.len()),
+    match request_with_progress(control, &request, Some(&mut file)).await? {
+        ControlResponse::Ok { .. } => {
+            let size = tokio::fs::metadata(local).await?.len();
+            file.finish(size);
+            Ok(size)
+        }
         ControlResponse::Error { message } => bail!(message),
         _ => bail!("unexpected pull response"),
     }
@@ -212,6 +226,44 @@ async fn remote_find(
         .collect())
 }
 
+// Size lookup is optional. Keep the same argument and identity boundaries as
+// find/mkdir, and never start a separate shell per file just for the meter.
+async fn remote_total(
+    control: &str,
+    device: Option<String>,
+    run_as: RunAs,
+    files: &[String],
+) -> Option<u64> {
+    let mut total = 0u64;
+    let mut paths = files.iter().peekable();
+    while paths.peek().is_some() {
+        let mut args = vec!["-c".to_owned(), "%s".to_owned(), "--".to_owned()];
+        let mut bytes = 0;
+        while let Some(path) = paths.peek() {
+            if args.len() > 3
+                && (args.len() >= 3 + MAX_MKDIR_BATCH_PATHS
+                    || bytes + path.len() > MAX_MKDIR_BATCH_BYTES)
+            {
+                break;
+            }
+            bytes += path.len() + 1;
+            args.push(paths.next()?.clone());
+        }
+        let count = args.len() - 3;
+        let (out, _, code) =
+            exec_control(control, device.clone(), run_as, "/system/bin/stat", args)
+                .await
+                .ok()?;
+        if code != Some(0) || out.lines().count() != count {
+            return None;
+        }
+        for line in out.lines() {
+            total = total.checked_add(line.trim().parse::<u64>().ok()?)?;
+        }
+    }
+    Some(total)
+}
+
 fn local_relative(remote_root: &str, remote_path: &str) -> Result<PathBuf> {
     let root = remote_root.trim_end_matches('/');
     let relative = if root.is_empty() {
@@ -243,6 +295,7 @@ async fn push_path(
     jobs: usize,
     local: PathBuf,
     remote: String,
+    meter: Meter,
 ) -> Result<String> {
     let jobs = transfer_jobs(jobs);
     let local = tokio::fs::canonicalize(local).await?;
@@ -256,7 +309,8 @@ async fn push_path(
         } else {
             remote
         };
-        let bytes = push_file(control, device, run_as, &local, remote).await?;
+        meter.plan(1, Some(metadata.len()));
+        let bytes = push_file(control, device, run_as, &local, remote, &meter).await?;
         return Ok(format!("pushed 1 file ({bytes} bytes)"));
     }
     if !metadata.is_dir() {
@@ -269,6 +323,7 @@ async fn push_path(
     let mut stack = vec![local.clone()];
     let mut remote_dirs = vec![remote.clone()];
     let mut pending_files = Vec::new();
+    let mut total = Some(0u64);
     while let Some(directory) = stack.pop() {
         let mut entries = tokio::fs::read_dir(&directory).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -283,11 +338,16 @@ async fn push_path(
                 remote_dirs.push(remote_path);
                 stack.push(path);
             } else if file_type.is_file() {
+                if meter.enabled() {
+                    let len = entry.metadata().await?.len();
+                    total = total.and_then(|sum| sum.checked_add(len));
+                }
                 pending_files.push((path, remote_path));
             }
         }
     }
 
+    meter.plan(pending_files.len(), total);
     ensure_remote_dirs(control, device.clone(), run_as, &remote_dirs).await?;
     let directories = remote_dirs.len() as u64;
     let mut files = 0u64;
@@ -299,8 +359,10 @@ async fn push_path(
         }
         let control = control.to_owned();
         let device = device.clone();
-        transfers
-            .spawn(async move { push_file(&control, device, run_as, &path, remote_path).await });
+        let meter = meter.clone();
+        transfers.spawn(async move {
+            push_file(&control, device, run_as, &path, remote_path, &meter).await
+        });
     }
     drain_transfers(&mut transfers, &mut files, &mut bytes).await?;
     Ok(format!(
@@ -315,10 +377,23 @@ pub(super) async fn run_push(
     jobs: usize,
     local: PathBuf,
     remote: String,
+    no_progress: bool,
 ) -> Result<()> {
+    let mut display = Display::new(no_progress);
+    let meter = display.meter(format!(
+        "Push {}",
+        local
+            .file_name()
+            .unwrap_or(local.as_os_str())
+            .to_string_lossy()
+    ));
     println!(
         "{}",
-        push_path(control, device, run_as, jobs, local, remote).await?
+        display
+            .run(push_path(
+                control, device, run_as, jobs, local, remote, meter
+            ))
+            .await?
     );
     Ok(())
 }
@@ -329,13 +404,16 @@ pub(super) async fn run_push_all(
     jobs: usize,
     local: PathBuf,
     remote: String,
+    no_progress: bool,
 ) -> Result<()> {
     let devices = list_devices(control).await?;
     if devices.is_empty() {
         bail!("no SideWire devices connected");
     }
+    let mut display = Display::new(no_progress);
     let mut tasks = tokio::task::JoinSet::new();
     for device in devices {
+        let meter = display.meter(format!("{} [{}]", device.name, &device.id[..8]));
         let control = control.to_owned();
         let local = local.clone();
         let remote = remote.clone();
@@ -347,14 +425,23 @@ pub(super) async fn run_push_all(
                 jobs,
                 local,
                 remote,
+                meter,
             )
             .await;
             (device, result)
         });
     }
+    let results = display
+        .run(async move {
+            let mut results = Vec::new();
+            while let Some(joined) = tasks.join_next().await {
+                results.push(joined?);
+            }
+            Ok(results)
+        })
+        .await?;
     let mut failed = false;
-    while let Some(joined) = tasks.join_next().await {
-        let (device, result) = joined?;
+    for (device, result) in results {
         match result {
             Ok(summary) => println!("[{}:{}] {summary}", device.name, &device.id[..8]),
             Err(error) => {
@@ -376,14 +463,40 @@ pub(super) async fn run_pull(
     jobs: usize,
     remote: String,
     local: PathBuf,
+    no_progress: bool,
 ) -> Result<()> {
+    let mut display = Display::new(no_progress);
+    let name = remote
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&remote);
+    let meter = display.meter(format!("Pull {name}"));
+    let summary = display
+        .run(pull_path(
+            control, device, run_as, jobs, remote, local, meter,
+        ))
+        .await?;
+    println!("{summary}");
+    Ok(())
+}
+
+async fn pull_path(
+    control: &str,
+    device: Option<String>,
+    run_as: RunAs,
+    jobs: usize,
+    remote: String,
+    local: PathBuf,
+    meter: Meter,
+) -> Result<String> {
     let jobs = transfer_jobs(jobs);
     let local = absolute_output(local)?;
     if !remote_is_dir(control, device.clone(), run_as, &remote).await? {
         let local = pull_file_destination(&remote, local).await?;
-        let bytes = pull_file(control, device, run_as, remote, &local).await?;
-        println!("pulled 1 file ({bytes} bytes)");
-        return Ok(());
+        meter.plan(1, None);
+        let bytes = pull_file(control, device, run_as, remote, &local, &meter).await?;
+        return Ok(format!("pulled 1 file ({bytes} bytes)"));
     }
 
     tokio::fs::create_dir_all(&local).await?;
@@ -394,6 +507,12 @@ pub(super) async fn run_pull(
     }
 
     let remote_files = remote_find(control, device.clone(), run_as, &remote, "f").await?;
+    let total = if meter.enabled() && remote_files.len() > 1 {
+        remote_total(control, device.clone(), run_as, &remote_files).await
+    } else {
+        None
+    };
+    meter.plan(remote_files.len(), total);
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut transfers = tokio::task::JoinSet::new();
@@ -408,17 +527,17 @@ pub(super) async fn run_pull(
         }
         let control = control.to_owned();
         let device = device.clone();
+        let meter = meter.clone();
         transfers.spawn(async move {
-            pull_file(&control, device, run_as, remote_file, &local_file).await
+            pull_file(&control, device, run_as, remote_file, &local_file, &meter).await
         });
     }
     drain_transfers(&mut transfers, &mut files, &mut bytes).await?;
 
-    println!(
+    Ok(format!(
         "pulled {files} files in {} directories ({bytes} bytes)",
         directories.len()
-    );
-    Ok(())
+    ))
 }
 
 #[cfg(test)]

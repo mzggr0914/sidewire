@@ -179,6 +179,8 @@ unpair() {
     echo "paired host not found" >&2
     exit 1
   }
+  # Do not let ensure_state restore a revoked record from a legacy install.
+  rm -f "$LEGACY_STATE/paired_hosts/$id.pair" || return 1
   rm -f "$file"
 }
 request_action() {
@@ -236,7 +238,7 @@ start_daemon() {
 }
 unpair_all() {
   ensure_state
-  rm -f "$PAIRS_DIR"/*.pair "$PAIRING_FILE"
+  rm -f "$PAIRING_FILE" "$LEGACY_STATE/paired_hosts"/*.pair "$PAIRS_DIR"/*.pair
 }
 stop_daemon() {
   cleanup_extra_daemons "" || return 1

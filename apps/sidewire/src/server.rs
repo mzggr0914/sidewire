@@ -65,6 +65,9 @@ pub(super) struct DeviceInfo {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum ControlRequest {
     Devices,
+    Unpair {
+        id: DeviceId,
+    },
     Ping {
         device: Option<String>,
     },
@@ -83,12 +86,16 @@ pub(super) enum ControlRequest {
         run_as: RunAs,
     },
     Push {
+        #[serde(default)]
+        progress: bool,
         device: Option<String>,
         local: String,
         remote: String,
         run_as: RunAs,
     },
     Pull {
+        #[serde(default)]
+        progress: bool,
         device: Option<String>,
         remote: String,
         local: String,
@@ -143,6 +150,10 @@ struct PtyControlOptions {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum ControlResponse {
+    Progress {
+        bytes: u64,
+        total: u64,
+    },
     Devices {
         devices: Vec<DeviceInfo>,
     },
@@ -519,7 +530,18 @@ async fn register_device(devices: &DeviceMap, session: DeviceSession) -> Result<
     let mode = session.mode;
     let peer = session.peer.clone();
     let monitor = session.clone();
-    let previous = devices.write().await.insert(id, session);
+    let previous = {
+        let mut active = devices.write().await;
+        // Serialize the final trust check and publication with CLI revocation.
+        if let Some(secret) = session.shared_secret
+            && !matches!(crate::trust::device_secret(id), Ok(Some(current)) if current == secret)
+        {
+            drop(active);
+            session.transport.close().await;
+            bail!("device {} is no longer paired", id.short());
+        }
+        active.insert(id, session)
+    };
     if let Some(existing) = previous
         && !existing.transport.same_connection(&monitor.transport)
         && !existing.transport.is_closed()
@@ -824,6 +846,9 @@ where
     }
     let request: ControlRequest = serde_json::from_str(line.trim_end())?;
     match request {
+        ControlRequest::Push { progress, .. } | ControlRequest::Pull { progress, .. } => {
+            handle_file_control(reader, &devices, request, progress).await
+        }
         ControlRequest::ExecStream {
             device,
             program,
@@ -856,7 +881,7 @@ where
             handle_control_pty(reader, &devices, options).await
         }
         other => {
-            let response = process_control(other, &devices).await;
+            let response = process_control(other, &devices, None).await;
             let mut encoded = serde_json::to_vec(&response)?;
             encoded.push(b'\n');
             reader.get_mut().write_all(&encoded).await?;
@@ -1091,8 +1116,83 @@ where
     Ok(())
 }
 
-async fn process_control(request: ControlRequest, devices: &DeviceMap) -> ControlResponse {
+#[derive(Default)]
+struct FileProgress {
+    total: std::sync::OnceLock<u64>,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+// Only local IPC carries progress. Old clients get one final JSON line, and
+// old servers ignore the optional request field without replaying a transfer.
+async fn handle_file_control<S>(
+    reader: BufReader<S>,
+    devices: &DeviceMap,
+    request: ControlRequest,
+    enabled: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut input, mut output) = tokio::io::split(reader);
+    let progress = FileProgress::default();
+    let (done, mut result) = tokio::sync::oneshot::channel();
+    let transfer = async {
+        let response = process_control(request, devices, enabled.then_some(&progress)).await;
+        let _ = done.send(response);
+        Ok::<(), anyhow::Error>(())
+    };
+    // Sample counters independently of disk/network I/O. A slow console
+    // cannot block the transfer or accumulate a queue of stale updates.
+    let report = async {
+        let mut last = None;
+        loop {
+            let response = tokio::select! {
+                biased;
+                result = &mut result => result?,
+                _ = tokio::time::sleep(crate::progress::INTERVAL), if enabled => {
+                    let Some(&total) = progress.total.get() else { continue };
+                    let bytes = progress.bytes.load(Ordering::Relaxed);
+                    if last == Some(bytes) { continue; }
+                    last = Some(bytes);
+                    ControlResponse::Progress { bytes, total }
+                }
+            };
+            let mut line = serde_json::to_vec(&response)?;
+            line.push(b'\n');
+            output.write_all(&line).await?;
+            output.flush().await?;
+            if !matches!(response, ControlResponse::Progress { .. }) {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        // Dropping the transfer cancels its remote stream on Ctrl+C or CLI exit.
+        biased;
+        _ = input.read_u8() => Ok(()),
+        result = async { tokio::try_join!(transfer, report) } => result.map(|_| ()),
+    }
+}
+
+async fn process_control(
+    request: ControlRequest,
+    devices: &DeviceMap,
+    progress: Option<&FileProgress>,
+) -> ControlResponse {
     match request {
+        ControlRequest::Unpair { id } => {
+            let mut active = devices.write().await;
+            if active
+                .get(&id)
+                .is_some_and(|s| s.security == SecurityMode::Secure)
+                && let Some(session) = active.remove(&id)
+            {
+                session.transport.close().await;
+            }
+            ControlResponse::Ok {
+                message: "disconnected".into(),
+            }
+        }
         ControlRequest::Devices => {
             let guard = devices.read().await;
             let mut list: Vec<DeviceInfo> = guard
@@ -1147,8 +1247,10 @@ async fn process_control(request: ControlRequest, devices: &DeviceMap) -> Contro
             local,
             remote,
             run_as,
+            ..
         } => match resolve_device(devices, device.as_deref()).await {
-            Ok((_, session)) => match remote_push(&session, &local, remote, run_as).await {
+            Ok((_, session)) => match remote_push(&session, &local, remote, run_as, progress).await
+            {
                 Ok(bytes) => ControlResponse::Ok {
                     message: format!("pushed {bytes} bytes"),
                 },
@@ -1165,8 +1267,10 @@ async fn process_control(request: ControlRequest, devices: &DeviceMap) -> Contro
             remote,
             local,
             run_as,
+            ..
         } => match resolve_device(devices, device.as_deref()).await {
-            Ok((_, session)) => match remote_pull(&session, remote, &local, run_as).await {
+            Ok((_, session)) => match remote_pull(&session, remote, &local, run_as, progress).await
+            {
                 Ok(bytes) => ControlResponse::Ok {
                     message: format!("pulled {bytes} bytes"),
                 },
@@ -1465,11 +1569,16 @@ async fn remote_push(
     local: &str,
     remote: String,
     run_as: RunAs,
+    progress: Option<&FileProgress>,
 ) -> Result<u64> {
     let mut file = File::open(local)
         .await
         .with_context(|| format!("open local file {local}"))?;
     let size = file.metadata().await?.len();
+    if let Some(counter) = progress {
+        let _ = counter.total.set(size);
+    }
+    let mut sent = 0u64;
     let mut stream = session.transport.open_stream().await?;
     let stream_id = stream.id();
     let request = FilePushRequest {
@@ -1497,6 +1606,10 @@ async fn remote_push(
             break;
         }
         stream.send_raw(FrameKind::FileChunk, &buffer[..n]).await?;
+        sent += n as u64;
+        if let Some(counter) = progress {
+            counter.bytes.store(sent, Ordering::Relaxed);
+        }
         if let Some(response) = stream.try_recv()? {
             match response.kind {
                 FrameKind::Error => bail!(
@@ -1507,6 +1620,9 @@ async fn remote_push(
                 other => bail!("unexpected push response during upload {other:?}"),
             }
         }
+    }
+    if sent != size {
+        bail!("push size changed: expected {size}, read {sent}");
     }
     stream.send_raw(FrameKind::FileEnd, &[]).await?;
     let done = stream.recv().await?;
@@ -1525,6 +1641,7 @@ async fn remote_pull(
     remote: String,
     local: &str,
     run_as: RunAs,
+    progress: Option<&FileProgress>,
 ) -> Result<u64> {
     let mut stream = session.transport.open_stream().await?;
     let stream_id = stream.id();
@@ -1544,15 +1661,17 @@ async fn remote_pull(
         ),
         other => bail!("unexpected pull response {other:?}"),
     };
+    if let Some(counter) = progress {
+        let _ = counter.total.set(meta.size);
+    }
     let path = PathBuf::from(local);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut file = File::create(&path)
-        .await
-        .with_context(|| format!("create {}", path.display()))?;
+    let (staged, mut file) =
+        sidewire_protocol::staged::StagedFile::create(&path, rand::random()).await?;
     stream.grant_window(FILE_FLOW_WINDOW).await?;
     let mut written = 0u64;
     let mut window_consumed = 0usize;
@@ -1560,8 +1679,14 @@ async fn remote_pull(
         let incoming = stream.recv().await?;
         match incoming.kind {
             FrameKind::FileChunk => {
+                if incoming.payload.len() as u64 > meta.size - written {
+                    bail!("pull size mismatch: received more than {} bytes", meta.size);
+                }
                 file.write_all(&incoming.payload).await?;
                 written += incoming.payload.len() as u64;
+                if let Some(counter) = progress {
+                    counter.bytes.store(written, Ordering::Relaxed);
+                }
                 window_consumed += incoming.payload.len();
                 if window_consumed >= FILE_FLOW_UPDATE_THRESHOLD {
                     stream.grant_window(window_consumed).await?;
@@ -1576,7 +1701,6 @@ async fn remote_pull(
             other => bail!("unexpected pull frame {other:?}"),
         }
     }
-    file.flush().await?;
     if written != meta.size {
         bail!(
             "pull size mismatch: expected {}, got {}",
@@ -1584,6 +1708,7 @@ async fn remote_pull(
             written
         );
     }
+    staged.commit(file).await?;
     Ok(written)
 }
 
@@ -1632,14 +1757,22 @@ async fn start_forward(
         .parse()?;
     let device_ip = session.device_ip;
     let shared_secret = session.shared_secret;
+    let lifetime = session.transport.clone();
     tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((mut local, peer)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = lifetime.wait_closed() => break,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = listener.accept() => result,
+            };
+            let Ok((mut local, peer)) = accepted else {
                 break;
             };
             let _ = local.set_nodelay(true);
             let token = token.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let result: Result<()> = async {
                     let mut remote = TcpStream::connect((device_ip, proxy_port)).await?;
                     remote.set_nodelay(true)?;
@@ -1682,14 +1815,30 @@ async fn start_reverse(
     let token = rand::random::<[u8; 16]>().to_vec();
     let relay_token = token.clone();
     let shared_secret = session.shared_secret;
+    let request = ProxyStartRequest {
+        id: format!("reverse-{device_port}-{host_port}"),
+        bind: format!("127.0.0.1:{device_port}"),
+        target: format!("{}:{relay_port}", session.local_ip),
+        token,
+        token_mode: ProxyTokenMode::Send,
+    };
+    remote_start_proxy(session, request).await?;
+    let lifetime = session.transport.clone();
     tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((mut incoming, peer)) = relay.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = lifetime.wait_closed() => break,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = relay.accept() => result,
+            };
+            let Ok((mut incoming, peer)) = accepted else {
                 break;
             };
             let _ = incoming.set_nodelay(true);
             let token = relay_token.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let result: Result<()> = async {
                     let mut local = TcpStream::connect(("127.0.0.1", host_port)).await?;
                     local.set_nodelay(true)?;
@@ -1723,16 +1872,11 @@ async fn start_reverse(
             });
         }
     });
-    let request = ProxyStartRequest {
-        id: format!("reverse-{device_port}-{host_port}"),
-        bind: format!("127.0.0.1:{device_port}"),
-        target: format!("{}:{relay_port}", session.local_ip),
-        token,
-        token_mode: ProxyTokenMode::Send,
-    };
-    remote_start_proxy(session, request).await?;
     Ok(format!("device tcp:{device_port} -> host tcp:{host_port}"))
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 #[cfg(test)]
 mod pty_tests {

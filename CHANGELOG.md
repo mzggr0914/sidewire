@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.3.0
+
+- Complete paths containing spaces and shell metacharacters in the Windows local shell editor. Unique quoted paths get a closing quote automatically.
+- Show live transfer progress, speed and ETA for push, pull and APK uploads, with per-device rows for multi-device pushes and a `--no-progress` option.
+- Stage regular file transfers alongside the destination and replace each file only after a successful transfer.
+- Close active secure sessions and their tunnels on pairing removal in the WebUI or desktop CLI. The Android wire protocol stays at 1.4.
+- Update Rust dependencies including Snow 0.10.3 and Postcard 1.2.0, remove unused heapless support and update Vite, pnpm and D8.
+
+Update the KernelSU module and desktop CLI together, then restart any running `sidewire server`. File replacement requires write access to the destination directory and space for the incoming file. SideWire refuses to replace symlinks and special files.
+
 ## 1.2.1
 
 - Install or update SideWire without rebooting on KernelSU builds with Hot install support. The WebUI is available immediately. An update restarts an already running daemon, and installations honor the Autostart setting.

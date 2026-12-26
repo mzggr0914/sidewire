@@ -34,6 +34,7 @@ mod console_output;
 mod control;
 mod discovery;
 mod pairing;
+mod progress;
 mod pty;
 mod server;
 mod transfer;
@@ -137,6 +138,9 @@ enum Command {
         command: Vec<String>,
     },
     Push {
+        /// Hide the live transfer meter.
+        #[arg(long)]
+        no_progress: bool,
         #[arg(short = 's', long)]
         device: Option<String>,
         #[arg(long)]
@@ -150,6 +154,9 @@ enum Command {
         remote: String,
     },
     Pull {
+        /// Hide the live transfer meter.
+        #[arg(long)]
+        no_progress: bool,
         #[arg(short = 's', long)]
         device: Option<String>,
         #[arg(long = "as", value_enum)]
@@ -161,6 +168,9 @@ enum Command {
         local: PathBuf,
     },
     Install {
+        /// Hide the APK upload meter.
+        #[arg(long)]
+        no_progress: bool,
         #[arg(short = 's', long)]
         device: Option<String>,
         #[arg(long = "as", value_enum)]
@@ -282,7 +292,7 @@ async fn main() -> Result<()> {
         }
         Command::Pair { target, discover } => pairing::run_pair(target, discover).await,
         Command::Paired => pairing::run_paired(),
-        Command::Unpair { device } => pairing::run_unpair(device),
+        Command::Unpair { device } => pairing::run_unpair(&control, device).await,
         Command::Discover { timeout_ms } => discovery::run_discover(timeout_ms).await,
         Command::Doctor { device } => {
             client::run_doctor(
@@ -352,6 +362,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Push {
+            no_progress,
             device,
             all,
             run_as,
@@ -364,7 +375,8 @@ async fn main() -> Result<()> {
             }
             let run_as = config::resolve_run_as(&app_config, run_as, RunAs::Shell);
             if all {
-                transfer::run_push_all(&control, run_as, jobs as usize, local, remote).await
+                transfer::run_push_all(&control, run_as, jobs as usize, local, remote, no_progress)
+                    .await
             } else {
                 transfer::run_push(
                     &control,
@@ -373,11 +385,13 @@ async fn main() -> Result<()> {
                     jobs as usize,
                     local,
                     remote,
+                    no_progress,
                 )
                 .await
             }
         }
         Command::Pull {
+            no_progress,
             device,
             run_as,
             jobs,
@@ -391,10 +405,12 @@ async fn main() -> Result<()> {
                 jobs as usize,
                 remote,
                 local,
+                no_progress,
             )
             .await
         }
         Command::Install {
+            no_progress,
             device,
             run_as,
             allow_test,
@@ -406,6 +422,7 @@ async fn main() -> Result<()> {
                 config::resolve_run_as(&app_config, run_as, RunAs::Shell),
                 allow_test,
                 apk,
+                no_progress,
             )
             .await
         }
@@ -530,6 +547,47 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_progress_coexists_with_target_and_jobs() {
+        let push = Cli::try_parse_from([
+            "sidewire",
+            "push",
+            "--all",
+            "--no-progress",
+            "--jobs",
+            "16",
+            "a",
+            "b",
+        ])
+        .unwrap();
+        assert!(matches!(
+            push.command,
+            Command::Push {
+                no_progress: true,
+                all: true,
+                jobs: 16,
+                ..
+            }
+        ));
+        let pull = Cli::try_parse_from([
+            "sidewire",
+            "pull",
+            "-s",
+            "dev",
+            "/sdcard/한 글",
+            ".",
+            "--no-progress",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pull.command,
+            Command::Pull {
+                no_progress: true,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn install_test_only_is_opt_in() {

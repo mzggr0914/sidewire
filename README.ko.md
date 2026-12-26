@@ -23,8 +23,8 @@ SideWire 연결은 ADB 세션으로 표시되지 않습니다. Android의 기본
 
 ## 요구 사항
 
-- arm64 Android 기기
-- KernelSU 모듈을 사용할 수 있는 환경
+- Android 12(API 31) 이상을 실행하는 ARM64 기기
+- 셸 사용에 필요한 KernelSU v3.3.0(32601) 이상. 재부팅 없이 설치하는 Hot install은 선택 기능으로, 공식 KernelSU v3.3.2부터 지원합니다.
 - Windows x86_64, macOS(Apple Silicon/Intel), Linux x86_64
 - PC와 Android가 같은 LAN/VPN에서 서로 통신 가능해야 함
 
@@ -59,6 +59,8 @@ sidewire exec --as root id
 
 Windows Terminal에서는 프로토콜 1.4로 연결하면 일반 명령줄을 PC에서 편집합니다. Tab은 기기에서 완성하고, 명령을 제출하면 프로그램·암호·계속 입력은 Android가 받습니다. `sidewire shell --raw`로 원격 편집을 선택할 수 있습니다. 네트워크 셸을 사용하는 동안 기기가 CPU 잠금을 유지하고 짧은 프레임을 주기적으로 보냅니다. 마지막 셸을 닫으면 잠금이 풀립니다.
 
+Windows 로컬 편집에서 `cd MP`를 입력하고 Tab을 누르면 `cd MP\ Manager/`처럼 공백을 처리합니다. `cd "MP`처럼 따옴표를 열고 시작하면 후보가 하나일 때 닫는 따옴표도 붙습니다. 디렉터리는 따옴표 안에서 하위 경로를 계속 입력할 수 있습니다.
+
 ## Android 클립보드
 
 ```powershell
@@ -81,6 +83,10 @@ sidewire pull /sdcard/MyFolder .\MyFolder
 
 단일 파일 `pull`의 목적지가 기존 로컬 디렉터리이면 원격 파일명을 유지해 저장합니다. 그 외에는 목적지를 저장할 파일 경로로 사용하며, 같은 이름의 파일이 있으면 덮어씁니다.
 
+터미널에서는 `push`, `pull`, `install`의 파일 전송 진행률과 속도, 예상 남은 시간을 표시합니다. 폴더는 전체 용량 기준이며 크기를 확인할 수 없으면 파일 수와 전송량을 표시합니다. `push --all`은 기기별로 표시합니다. `--no-progress`로 숨길 수 있으며 출력 리디렉션 시 자동으로 숨깁니다. PC 서버를 업데이트한 뒤에는 실행 중인 서버를 다시 시작하세요.
+
+일반 파일은 대상 디렉터리에 임시 파일을 만든 뒤 전송이 완료되면 파일별로 교체합니다. 디렉터리 쓰기 권한과 새 파일을 저장할 여유 공간이 필요합니다. 대상이 심볼릭 링크나 특수 파일이면 교체를 거부합니다. 프로세스가 강제 종료되면 `.sidewire-*.part` 파일이 남을 수 있습니다.
+
 ## 연결 모드
 
 **Outbound**는 Android가 PC의 `sidewire server`로 접속하는 기본 방식입니다.
@@ -100,6 +106,8 @@ Secure 모드는 짧게 유지되는 페어링 PIN에 SPAKE2를 사용하고, �
 신뢰할 수 있는 개발용 네트워크를 위한 plaintext 모드도 있지만 양쪽에서 직접 켜야 하며, secure 연결이 자동으로 plaintext로 내려가지는 않습니다.
 
 보안 취약점 제보 방법은 [SECURITY.ko.md](SECURITY.ko.md)를 참고하세요.
+
+WebUI에서 페어링을 삭제하면 해당 PC의 보안 세션과 터널이 종료됩니다. PC의 `sidewire unpair <기기명 또는 ID>`는 PC에 저장된 페어링을 지우고 해당 PC 서버에 연결 종료를 요청합니다. 이후 보안 연결에는 새 PIN 페어링이 필요합니다. 인증을 사용하지 않는 Insecure 세션에는 적용되지 않습니다.
 
 ## 빌드
 

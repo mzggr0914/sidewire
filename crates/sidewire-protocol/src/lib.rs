@@ -4,6 +4,7 @@ mod flow;
 mod frame;
 mod messages;
 mod security;
+pub mod staged;
 
 pub use discovery::*;
 pub use flow::*;

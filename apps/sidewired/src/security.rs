@@ -79,6 +79,59 @@ fn paired_host_secret(pairs_dir: Option<&str>, host_id: DeviceId) -> Result<Opti
     let secret = text.lines().find_map(|line| line.strip_prefix("secret="));
     secret.map(key_from_hex).transpose()
 }
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn pairing_watch(path: &Path) -> std::io::Result<tokio::io::unix::AsyncFd<fs::File>> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // Watch only the authenticated record. The controller may chmod unrelated
+    // records when refreshing the WebUI, which must not disconnect a session.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: inotify_init1 returned a fresh descriptor owned by this watcher.
+    let fd = unsafe { fs::File::from_raw_fd(fd) };
+    let mask = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
+    if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the file descriptor is nonblocking and exclusively owned by AsyncFd.
+    Ok(unsafe { tokio::io::unix::AsyncFd::register(fd) }?)
+}
+
+pub(super) async fn wait_for_revocation(
+    pairs_dir: Option<&str>,
+    host_id: DeviceId,
+    secret: Option<[u8; 32]>,
+) -> Result<()> {
+    let Some(secret) = secret else {
+        return std::future::pending().await;
+    };
+    let directory = pairs_dir.context("missing paired-host directory")?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let watch = pairing_watch(&paired_path(directory, host_id));
+    // Recheck *after* subscribing, covering removal during the handshake.
+    loop {
+        if paired_host_secret(Some(directory), host_id)? != Some(secret) {
+            bail!("pairing for host {} revoked", host_id.short());
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Ok(watch) = &watch {
+            use std::io::Read;
+            let mut events = [0u8; 512];
+            watch
+                .async_io(tokio::io::Interest::READABLE, |mut fd| fd.read(&mut events))
+                .await?;
+            bail!("pairing for host {} changed", host_id.short());
+        }
+        // Only for development platforms and kernels denying inotify.
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
 fn store_paired_host(
     pairs_dir: &str,
     host_id: DeviceId,
@@ -443,6 +496,145 @@ pub(super) async fn run_pairing_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unpair_during_authenticated_push_closes_session_and_preserves_destination() {
+        use sidewire_protocol::{
+            ExecIdentity, FilePushRequest, FrameKind, Hello, PeerRole, SecureFrameReader,
+            SecureFrameWriter, VERSION, capabilities, frame,
+        };
+        timeout(Duration::from_secs(6), async {
+            let dir =
+                std::env::temp_dir().join(format!("sidewire-revoke-{}", rand::random::<u64>()));
+            let path = dir.to_str().unwrap();
+            let host = DeviceId([7; 16]);
+            let device_id = DeviceId([9; 16]);
+            let key = [13; 32];
+            store_paired_host(path, host, "test", key).unwrap();
+            let dest = dir.join("existing");
+            fs::write(&dest, b"original").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (cli, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let mut cli = cli.unwrap();
+            let task = tokio::spawn(crate::serve(
+                accepted.unwrap().0,
+                crate::ServeOptions {
+                    device_id,
+                    name: "test".into(),
+                    inbound: true,
+                    security_mode: SecurityMode::Secure,
+                    pairs_dir: Some(path.into()),
+                    clipboard: None,
+                    established: None,
+                },
+            ));
+            let _: SecurityBanner = read_packet(&mut cli).await.unwrap();
+            write_packet(
+                &mut cli,
+                &SecurityClientHello {
+                    node_id: host,
+                    security: SecurityMode::Secure,
+                    protocol_version: VERSION,
+                },
+            )
+            .await
+            .unwrap();
+            let decision: SecurityDecision = read_packet(&mut cli).await.unwrap();
+            assert!(decision.accepted);
+            let noise =
+                noise_initiator(&mut cli, &key, &security_prologue(VERSION, host, device_id))
+                    .await
+                    .unwrap();
+            let (rx, tx) = cli.into_split();
+            let mut reader = SecureFrameReader::new(rx, Some(noise.clone()));
+            let mut writer = SecureFrameWriter::new(tx, Some(noise));
+            let hello = Hello {
+                device_id: None,
+                role: PeerRole::Host,
+                name: "test".into(),
+                protocol_version: VERSION,
+                capabilities: capabilities::ALL,
+            };
+            writer
+                .write_frame(&frame(FrameKind::Hello, 0, &hello).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reader.read_frame().await.unwrap().kind, FrameKind::HelloAck);
+            let push = FilePushRequest {
+                path: dest.to_string_lossy().into_owned(),
+                identity: ExecIdentity::Root,
+            };
+            writer
+                .write_frame(&frame(FrameKind::PushRequest, 1, &push).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reader.read_frame().await.unwrap().kind, FrameKind::FileMeta);
+            assert_eq!(
+                reader.read_frame().await.unwrap().kind,
+                FrameKind::StreamWindowUpdate
+            );
+            writer
+                .write_raw(FrameKind::FileChunk, 1, b"incomplete")
+                .await
+                .unwrap();
+            fs::remove_file(paired_path(path, host)).unwrap();
+            assert!(task.await.unwrap().is_err());
+            assert!(reader.read_frame().await.is_err());
+            while fs::read_dir(&dir).unwrap().count() > 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            fs::remove_file(dest).unwrap();
+            fs::remove_dir(dir).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocation_targets_only_the_authenticated_record_and_covers_handshake_races() {
+        let dir = std::env::temp_dir().join(format!("sidewire-hosts-{}", rand::random::<u64>()));
+        let path = dir.to_str().unwrap();
+        let a = DeviceId([1; 16]);
+        let b = DeviceId([2; 16]);
+        store_paired_host(path, a, "A", [1; 32]).unwrap();
+        store_paired_host(path, b, "B", [2; 32]).unwrap();
+        let session = wait_for_revocation(Some(path), a, Some([1; 32]));
+        tokio::pin!(session);
+        assert!(
+            timeout(Duration::from_millis(20), &mut session)
+                .await
+                .is_err()
+        );
+        fs::remove_file(paired_path(path, b)).unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), &mut session)
+                .await
+                .is_err()
+        );
+        fs::remove_file(paired_path(path, a)).unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), &mut session)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        store_paired_host(path, a, "A", [3; 32]).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(100),
+                wait_for_revocation(Some(path), a, Some([1; 32]))
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        fs::remove_file(paired_path(path, a)).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn pairing_guard_rate_limits_an_ip() {

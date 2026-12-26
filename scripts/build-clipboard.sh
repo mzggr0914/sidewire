@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 destination="${1:-$ROOT/target-android/sidewire-clipboard.jar}"
-version=9.5.33
-expected_sha256=9743e95de295fb6f5490e21da26536e4d0921809511423122ff20328a572e7f5
+version=9.6.3
+expected_sha256=1b6a1ae2e088c7821256c71e1e5df7b0d0b1e4ed397bede779bfe116754895ac
 tool_dir="$ROOT/target/tools"
 r8="$tool_dir/r8-$version.jar"
 

@@ -16,6 +16,7 @@ mod clipboard;
 mod completion;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 mod pty;
+mod push;
 mod security;
 #[cfg(target_os = "android")]
 mod shell_activity;
@@ -511,7 +512,7 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
         mut established,
     } = options;
     let local_capabilities = daemon_capabilities(clipboard.as_ref());
-    let (noise, shared_secret, peer_capabilities, negotiated_protocol) = tokio::time::timeout(
+    let (peer_id, noise, shared_secret, peer_capabilities, negotiated_protocol) = tokio::time::timeout(
         Duration::from_secs(CONNECTION_SETUP_TIMEOUT_SECS),
         async {
     let secured = if inbound {
@@ -577,7 +578,7 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
         tracing::info!(host = %ack.name, protocol = %sidewire_protocol::protocol_label(protocol), security = security_mode.as_str(), "handshake complete");
         (ack.capabilities, protocol)
     };
-    Ok::<_, anyhow::Error>((noise, shared_secret, peer_capabilities, negotiated_protocol))
+    Ok::<_, anyhow::Error>((secured.peer_id, noise, shared_secret, peer_capabilities, negotiated_protocol))
         },
     )
     .await
@@ -624,7 +625,7 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
     >::new()));
 
     let heartbeat = negotiated_capabilities & sidewire_protocol::capabilities::HEARTBEAT != 0;
-    let result: Result<()> = async {
+    let requests = async {
         loop {
             let request = tokio::select! {
                 result = async {
@@ -645,7 +646,10 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
                 _ = writer.wait_failed() => bail!("device connection writer stopped"),
             };
             let stream_id = request.stream_id;
-            if matches!(request.kind, FrameKind::StreamWindowUpdate | FrameKind::PtyWindowUpdate) {
+            if matches!(
+                request.kind,
+                FrameKind::StreamWindowUpdate | FrameKind::PtyWindowUpdate
+            ) {
                 let (kind, credit) = FlowKind::decode_window_update(&request)?;
                 if !writer.add_flow_credit(stream_id, kind, credit)? {
                     tracing::debug!(stream_id, "dropping late window update for inactive stream");
@@ -712,9 +716,14 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
                     let routes = routes.clone();
                     let cancels = cancels.clone();
                     tokio::spawn(async move {
-                        let result =
-                            handle_push(&writer, stream_id, &request.payload, &mut inbox, cancel)
-                                .await;
+                        let result = push::handle_push(
+                            &writer,
+                            stream_id,
+                            &request.payload,
+                            &mut inbox,
+                            cancel,
+                        )
+                        .await;
                         unregister_stream(&routes, stream_id).await;
                         unregister_cancel(&cancels, stream_id).await;
                         if let Err(error) = result {
@@ -740,7 +749,9 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
                 }
                 FrameKind::PtyOpen | FrameKind::ShellOpen => {
                     let local_edit = request.kind == FrameKind::ShellOpen;
-                    if local_edit && !interactive_shell { bail!("interactive shell was not negotiated"); }
+                    if local_edit && !interactive_shell {
+                        bail!("interactive shell was not negotiated");
+                    }
                     let mut inbox = register_stream(&routes, stream_id).await?;
                     let cancel = register_cancel(&cancels, stream_id).await?;
                     writer.register_flow_stream(stream_id, FlowKind::Pty)?;
@@ -873,7 +884,7 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
                         let result: Result<()> = async {
                             let req: ProxyStartRequest = decode(&request.payload)?;
                             let proxy_id = req.id.clone();
-                            let start = start_proxy(&req, shared_secret);
+                            let start = start_proxy(&req, shared_secret, writer.clone());
                             tokio::pin!(start);
                             let (ack, task) = tokio::select! {
                                 biased;
@@ -914,9 +925,13 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
                 }
             }
         }
-    }
-    .await;
-
+    };
+    let result = tokio::select! {
+        biased;
+        revoked = security::wait_for_revocation(pairs_dir.as_deref(), peer_id, shared_secret) => revoked,
+        result = requests => result,
+    };
+    writer.close();
     {
         let mut routes = routes.lock().unwrap();
         for stream_id in routes.keys().copied().collect::<Vec<_>>() {
@@ -931,7 +946,6 @@ async fn serve(mut stream: TcpStream, options: ServeOptions) -> Result<()> {
     for (_, task) in proxies.lock().await.drain() {
         task.abort();
     }
-    writer.close();
     result
 }
 async fn send_ack(
@@ -1022,6 +1036,11 @@ async fn handle_exec(
     if let Some(cwd) = &request.cwd {
         command.current_dir(cwd);
     }
+    #[cfg(unix)]
+    command.process_group(0);
+    if *cancel.borrow() {
+        bail!("stream {stream_id} canceled");
+    }
 
     let mut child = command
         .spawn()
@@ -1033,42 +1052,52 @@ async fn handle_exec(
     let mut stdout_done = false;
     let mut stderr_done = false;
 
-    while !stdout_done || !stderr_done {
-        tokio::select! {
-            biased;
-            changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    bail!("stream {stream_id} canceled");
+    let forward = async {
+        while !stdout_done || !stderr_done {
+            tokio::select! {
+                read = stdout.read(&mut stdout_buffer), if !stdout_done => {
+                    let read = read?;
+                    if read == 0 {
+                        stdout_done = true;
+                    } else {
+                        writer
+                            .send_raw(FrameKind::ExecStdout, stream_id, &stdout_buffer[..read])
+                            .await?;
+                    }
                 }
-            }
-            read = stdout.read(&mut stdout_buffer), if !stdout_done => {
-                let read = read?;
-                if read == 0 {
-                    stdout_done = true;
-                } else {
-                    writer
-                        .send_raw(FrameKind::ExecStdout, stream_id, &stdout_buffer[..read])
-                        .await?;
-                }
-            }
-            read = stderr.read(&mut stderr_buffer), if !stderr_done => {
-                let read = read?;
-                if read == 0 {
-                    stderr_done = true;
-                } else {
-                    writer
-                        .send_raw(FrameKind::ExecStderr, stream_id, &stderr_buffer[..read])
-                        .await?;
+                read = stderr.read(&mut stderr_buffer), if !stderr_done => {
+                    let read = read?;
+                    if read == 0 {
+                        stderr_done = true;
+                    } else {
+                        writer
+                            .send_raw(FrameKind::ExecStderr, stream_id, &stderr_buffer[..read])
+                            .await?;
+                    }
                 }
             }
         }
-    }
 
-    let status = child.wait().await?;
+        Ok::<_, anyhow::Error>(child.wait().await?)
+    };
+    let status = tokio::select! {
+        biased;
+        _ = wait_for_stream_cancel(&mut cancel) => Err(anyhow::anyhow!("stream {stream_id} canceled")),
+        result = forward => result,
+    };
+    if status.is_err() {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            // Only the process group created for this command is terminated.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
     let exit = ExecExit {
-        code: status.code(),
+        code: status?.code(),
     };
     writer
         .send(&frame(FrameKind::ExecExit, stream_id, &exit)?)
@@ -1123,159 +1152,6 @@ async fn account_file_window(
         writer.send_window_update(stream_id, *consumed).await?;
         *consumed = 0;
     }
-    Ok(())
-}
-
-async fn handle_push(
-    writer: &MuxWriter,
-    stream_id: u32,
-    payload: &[u8],
-    inbox: &mut tokio::sync::mpsc::Receiver<Frame>,
-    mut cancel: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let request: FilePushRequest = decode(payload)?;
-    if matches!(request.identity, ExecIdentity::Root) {
-        let mut file = tokio::fs::File::create(&request.path)
-            .await
-            .with_context(|| format!("create {}", request.path))?;
-        writer
-            .send(&frame(
-                FrameKind::FileMeta,
-                stream_id,
-                &FileMeta { size: 0 },
-            )?)
-            .await?;
-        writer
-            .send_window_update(stream_id, FILE_FLOW_WINDOW)
-            .await?;
-        let mut window_consumed = 0usize;
-        loop {
-            let incoming = tokio::select! {
-                biased;
-                _ = wait_for_stream_cancel(&mut cancel) => bail!("stream {stream_id} canceled"),
-                incoming = inbox.recv() => incoming
-                    .context("device connection closed during push")?,
-            };
-            if incoming.stream_id != stream_id {
-                bail!("unexpected stream {} during push", incoming.stream_id);
-            }
-            match incoming.kind {
-                FrameKind::FileChunk => {
-                    file.write_all(&incoming.payload).await?;
-                    account_file_window(
-                        writer,
-                        stream_id,
-                        &mut window_consumed,
-                        incoming.payload.len(),
-                    )
-                    .await?;
-                }
-                FrameKind::FileEnd => break,
-                _ => bail!("unexpected frame {:?} during push", incoming.kind),
-            }
-        }
-        file.flush().await?;
-        writer.send_raw(FrameKind::FileEnd, stream_id, &[]).await?;
-        return Ok(());
-    }
-
-    let mut command = identity_command(
-        request.identity,
-        "exec 3>\"$1\" || exit $?; printf R; exec /system/bin/cat >&3",
-        &request.path,
-    )
-    .await?;
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("create {}", request.path))?;
-    let mut child_stdin = child.stdin.take().context("push child stdin unavailable")?;
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .context("push child stdout unavailable")?;
-    let mut ready = [0u8; 1];
-    let readiness = tokio::select! {
-        biased;
-        _ = wait_for_stream_cancel(&mut cancel) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            bail!("stream {stream_id} canceled");
-        }
-        readiness = child_stdout.read_exact(&mut ready) => readiness,
-    };
-    drop(child_stdout);
-    if readiness.is_err() || ready[0] != b'R' {
-        drop(child_stdin);
-        let output = child.wait_with_output().await?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
-        if !stderr.is_empty() {
-            bail!("write {}: {stderr}", request.path);
-        }
-        readiness.with_context(|| format!("open {} for push", request.path))?;
-        bail!("open {} for push did not become ready", request.path);
-    }
-    writer
-        .send(&frame(
-            FrameKind::FileMeta,
-            stream_id,
-            &FileMeta { size: 0 },
-        )?)
-        .await?;
-    writer
-        .send_window_update(stream_id, FILE_FLOW_WINDOW)
-        .await?;
-    let mut window_consumed = 0usize;
-
-    let transfer_result: Result<()> = async {
-        loop {
-            let incoming = tokio::select! {
-                biased;
-                _ = wait_for_stream_cancel(&mut cancel) => bail!("stream {stream_id} canceled"),
-                incoming = inbox.recv() => incoming
-                    .context("device connection closed during push")?,
-            };
-            if incoming.stream_id != stream_id {
-                bail!("unexpected stream {} during push", incoming.stream_id);
-            }
-            match incoming.kind {
-                FrameKind::FileChunk => {
-                    child_stdin.write_all(&incoming.payload).await?;
-                    account_file_window(
-                        writer,
-                        stream_id,
-                        &mut window_consumed,
-                        incoming.payload.len(),
-                    )
-                    .await?;
-                }
-                FrameKind::FileEnd => break,
-                _ => bail!("unexpected frame {:?} during push", incoming.kind),
-            }
-        }
-        child_stdin.shutdown().await?;
-        Ok(())
-    }
-    .await;
-    drop(child_stdin);
-    let output = child.wait_with_output().await?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
-    if let Err(error) = transfer_result {
-        if !stderr.is_empty() {
-            bail!("write {}: {stderr}", request.path);
-        }
-        return Err(error).with_context(|| format!("write {}", request.path));
-    }
-    if !output.status.success() {
-        bail!("write {}: {stderr}", request.path);
-    }
-    writer.send_raw(FrameKind::FileEnd, stream_id, &[]).await?;
     Ok(())
 }
 
@@ -1467,6 +1343,7 @@ fn sanitize_shell_hostname(value: &str) -> Option<String> {
 async fn start_proxy(
     request: &ProxyStartRequest,
     shared_secret: Option<[u8; 32]>,
+    writer: MuxWriter,
 ) -> Result<(ProxyStartAck, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(&request.bind)
         .await
@@ -1477,14 +1354,21 @@ async fn start_proxy(
     let mode = request.token_mode;
     let id = request.id.clone();
     let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((mut incoming, peer)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = writer.wait_failed() => break,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = listener.accept() => result,
+            };
+            let Ok((mut incoming, peer)) = accepted else {
                 break;
             };
             let _ = incoming.set_nodelay(true);
             let target = target.clone();
             let token = token.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let result: Result<()> = async {
                     match mode {
                         ProxyTokenMode::Expect => {

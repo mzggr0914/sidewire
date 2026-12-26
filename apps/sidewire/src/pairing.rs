@@ -143,8 +143,28 @@ pub(super) fn run_paired() -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn run_unpair(selector: String) -> Result<()> {
+pub(super) async fn run_unpair(control: &str, selector: String) -> Result<()> {
     let removed = crate::trust::remove_device(&selector)?;
+    // Removal must also work offline. A running server owns any live sockets.
+    let request = ControlRequest::Unpair { id: removed.id };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        crate::client::request_control(control, &request),
+    )
+    .await
+    {
+        Ok(Ok(ControlResponse::Ok { .. })) => {}
+        Ok(Err(error))
+            if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                )
+            }) => {}
+        _ => eprintln!(
+            "Local pairing removed. Could not confirm disconnection. Restart any older SideWire server."
+        ),
+    }
     println!(
         "Removed pairing for {} [{}]",
         removed.name,

@@ -25,8 +25,8 @@ SideWire connections do not appear as ADB sessions. Under Android’s default se
 
 ## Requirements
 
-- arm64 Android device
-- KernelSU-compatible module environment
+- ARM64 device running Android 12 (API 31) or later
+- KernelSU v3.3.0 (32601) or later for shell access. Hot install is optional and available in official KernelSU v3.3.2 and later.
 - Windows x86_64, macOS (Apple Silicon or Intel), or Linux x86_64 host
 - both devices reachable over the same LAN/VPN
 
@@ -61,6 +61,8 @@ sidewire exec --as root id
 
 On Windows Terminal, protocol 1.4 peers edit ordinary command lines locally and hand input back to Android for programs, password reads and continuations. Tab completes against the device. Use `sidewire shell --raw` for native remote editing. While a network shell is open, the device holds a partial wake lock and sends short activity frames. Closing the last shell releases the lock.
 
+In the Windows local editor, typing `cd MP` and pressing Tab can complete to `cd MP\ Manager/`. Starting with `cd "MP` closes the quote on a unique match and keeps the cursor inside it for a directory, ready for the next path component.
+
 ## Android clipboard
 
 ```powershell
@@ -83,6 +85,10 @@ Recursive `push`/`pull` transfers use up to 4 concurrent files by default; use `
 
 For a single-file `pull`, an existing local directory keeps the remote file name. Otherwise, the destination is used as the output file path. An existing output file is overwritten.
 
+In a terminal, `push`, `pull` and the upload phase of `install` show progress, speed and estimated time remaining. Folder progress uses total bytes when available and falls back to file counts and bytes transferred. Each device gets a separate row for `push --all`. Use `--no-progress` to hide the display. Redirecting output also hides it. Restart a running desktop server after updating.
+
+Regular files are staged in the destination directory and replaced individually on success. This requires directory write access and space for the incoming file. Transfers reject symlink and special-file destinations. An abrupt process shutdown can leave a `.sidewire-*.part` file behind.
+
 ## Connection modes
 
 **Outbound** is the usual setup: Android connects to `sidewire server` on the PC.
@@ -102,6 +108,8 @@ Secure mode uses SPAKE2 for the short-lived pairing PIN and Noise for authentica
 Plaintext mode exists for trusted development networks, but both sides must explicitly opt into it. Secure connections never silently downgrade.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+Removing a PC in the WebUI closes its secure sessions and tunnels. On the PC, `sidewire unpair <device-name-or-id>` removes local trust and requests disconnection from the selected desktop server. Pair with a fresh PIN to reconnect securely. Insecure sessions do not use pairing and are unaffected.
 
 ## Building
 

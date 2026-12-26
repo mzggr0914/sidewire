@@ -86,7 +86,7 @@ fn format_completion_candidates(
     }
     let max_chars = candidates
         .iter()
-        .map(|candidate| candidate.chars().count())
+        .map(|candidate| unicode_width::UnicodeWidthStr::width(candidate.as_str()))
         .max()
         .unwrap_or(1);
     let column_width = (max_chars + 2).max(2);
@@ -101,7 +101,8 @@ fn format_completion_candidates(
             };
             output.push_str(candidate);
             if column + 1 < columns && index + rows < candidates.len() {
-                let padding = column_width.saturating_sub(candidate.chars().count());
+                let padding = column_width
+                    .saturating_sub(unicode_width::UnicodeWidthStr::width(candidate.as_str()));
                 output.extend(std::iter::repeat_n(' ', padding));
             }
         }
